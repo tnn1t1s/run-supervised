@@ -34,8 +34,8 @@ run-supervised --budget <secs> [options] -- <command> [args...]
   per-job time + overhead), never from generic caution. Hard kill at 2x
   budget wall time.
 - `--idle <secs>` — kill if the command emits no output this long
-  (default budget/2, min 60). The CI output-idle rule: silence is the
-  hang signal, aliveness is not.
+  (default budget/2, min 60). The CI output-idle rule: lack of output is
+  the stall signal; process aliveness is not a useful one.
 - `--label <text>` — name shown in every event line.
 - `--status-file <path>` — mirror the latest event to a statusline file.
 - `--retry-of <note>` — REQUIRED when re-running something that failed:
@@ -59,7 +59,7 @@ timers freeze during sleep and will lie to you).
 ## Rules this tool enforces so you don't have to remember them
 
 1. No background work without a stated budget.
-2. A silent process is a failed process — output-idle kills, not waits.
+2. A process with no output for the idle window is treated as stalled and killed, not waited on.
 3. No retry without a stated diff from the previous attempt.
 4. Claims of work are checkable: use `--db` and query the `runs` table.
 

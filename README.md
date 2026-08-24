@@ -8,8 +8,9 @@ Agents cannot sense time. Prose rules about budgets and updates decay in
 long sessions. This wrapper is the discipline as mechanism:
 
 - **Wall-clock budget** — stated at launch, hard kill at 2x.
-- **Output-idle kill** — a process that stops emitting output is dead,
-  whatever the process table says.
+- **Output-idle kill** — a process that produces no output for the idle
+  window is treated as stalled and killed, regardless of what the
+  process table says.
 - **Sleep detection** — wall-clock jumps are logged `SLEPT`; on macOS the
   child runs under `caffeinate -i` so the machine cannot idle-sleep
   mid-run. Monotonic timers freeze during sleep; wall time is the
