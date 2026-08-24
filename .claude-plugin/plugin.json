@@ -1,0 +1,13 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "run-supervised",
+  "version": "0.1.0",
+  "description": "Deterministic watchdog for agent-launched work: wall-clock budgets, output-idle kill, sleep detection, caffeinate, retry gate, and an optional sqlite proof-of-work ledger.",
+  "author": {
+    "name": "tnn1t1s",
+    "email": "3397401+tnn1t1s@users.noreply.github.com"
+  },
+  "skills": [
+    "./.claude/skills/run-supervised"
+  ]
+}

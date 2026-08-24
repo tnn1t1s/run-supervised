@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# run-supervised — deterministic watchdog for long-running agent-launched work.
+#
+#   run-supervised --budget <secs> [options] -- <command> [args...]
+#
+# Options:
+#   --budget <secs>        expected duration. Hard kill at 2x budget WALL time.
+#   --idle <secs>          kill if the command produces no new output for this
+#                          long (default: budget/2, min 60). CI output-idle rule.
+#   --label <text>         short name for status lines (default: first word of cmd)
+#   --status-file <path>   also mirror one-line status here (e.g.
+#                          ~/.claude/status/<session>.line)
+#   --retry-of <note>      REQUIRED when re-running something that failed:
+#                          one line stating what changed since the last attempt.
+#                          Recorded in the event log. "nothing" refuses to run.
+#   --db <path>            proof-of-work ledger (sqlite file; duckdb-readable).
+#                          One row per run: inserted at START (outcome=running,
+#                          visible while in flight), finalized at exit with
+#                          outcome done|stalled|overrun, exit code, elapsed,
+#                          slept count. Env fallback: RUN_SUPERVISED_DB.
+#   --agent-id <id>        who ran this (env fallback: RUN_SUPERVISED_AGENT,
+#                          then CLAUDE_SESSION_ID). Lets an observer validate
+#                          an agent's claims against the ledger.
+#
+# Behavior:
+#   * On darwin, the child runs under `caffeinate -i` so the machine cannot
+#     idle-sleep mid-run (the 2026-08-23 incident: workstation slept 60s after
+#     a validator launch; the frozen run looked alive for 67 wall minutes).
+#   * Emits machine-readable events on stdout: START / PROGRESS / SLEPT /
+#     STALLED / OVERRUN / DONE. Monitor-friendly: pipe or watch this output.
+#   * Detects sleep gaps (wall-clock jumps > 3x poll interval) and logs SLEPT —
+#     monotonic timers lie after sleep; wall time is the authority here.
+#   * Exit code: child's on DONE; 124 on idle-stall kill; 125 on overrun kill;
+#     2 on usage error.
+#
+# This wrapper IS the operational discipline (medios-teams#90): budgets,
+# output-idle, sleep-awareness, and the retry-diff gate live here as
+# mechanism, not as prose an agent must remember.
+
+set -uo pipefail
+
+BUDGET="" IDLE="" LABEL="" STATUS_FILE="" RETRY_OF=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --budget)      BUDGET="$2"; shift 2 ;;
+    --idle)        IDLE="$2"; shift 2 ;;
+    --label)       LABEL="$2"; shift 2 ;;
+    --status-file) STATUS_FILE="$2"; shift 2 ;;
+    --retry-of)    RETRY_OF="$2"; shift 2 ;;
+    --db)          DB="$2"; shift 2 ;;
+    --agent-id)    AGENT_ID="$2"; shift 2 ;;
+    --)            shift; break ;;
+    *) echo "run-supervised: unknown option $1" >&2; exit 2 ;;
+  esac
+done
+# Proof-of-work database (opt-in): --db PATH or RUN_SUPERVISED_DB env.
+# Every supervised run writes one row at START (visible while running)
+# and finalizes it at exit — so an observer can validate an agent's
+# claims ("I ran X") against the ledger at any time. sqlite3 file;
+# duckdb reads it natively for research queries later.
+: "${DB:=${RUN_SUPERVISED_DB:-}}"
+: "${AGENT_ID:=${RUN_SUPERVISED_AGENT:-${CLAUDE_SESSION_ID:-unknown}}}"
+[ -n "$BUDGET" ] || { echo "run-supervised: --budget is required" >&2; exit 2; }
+[ $# -gt 0 ]     || { echo "run-supervised: no command given after --" >&2; exit 2; }
+if [ "$(printf '%s' "$RETRY_OF" | tr '[:upper:]' '[:lower:]')" = "nothing" ]; then
+  echo "run-supervised: --retry-of 'nothing' refused — diagnose before retrying" >&2
+  exit 2
+fi
+: "${IDLE:=$(( BUDGET / 2 > 60 ? BUDGET / 2 : 60 ))}"
+: "${LABEL:=$1}"
+HARD_CAP=$(( BUDGET * 2 ))
+POLL=10
+
+OUT="$(mktemp -t run-supervised.XXXXXX)"
+say() {  # event line to stdout + optional status file
+  echo "[$LABEL] $*"
+  [ -n "$STATUS_FILE" ] && echo "[$LABEL] $*" > "$STATUS_FILE" 2>/dev/null || true
+}
+
+CAFF=""
+if [ "$(uname)" = "Darwin" ] && command -v caffeinate >/dev/null; then
+  CAFF="caffeinate -i"
+fi
+
+ROW=""
+db_init_and_start() {
+  [ -n "$DB" ] || return 0
+  sqlite3 "$DB" "
+    CREATE TABLE IF NOT EXISTS runs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      agent_id TEXT, label TEXT, command TEXT,
+      budget_secs INTEGER, idle_secs INTEGER, retry_of TEXT,
+      started_at TEXT, ended_at TEXT, elapsed_secs INTEGER,
+      outcome TEXT, exit_code INTEGER, slept INTEGER DEFAULT 0,
+      host TEXT
+    );" 2>/dev/null || { say "WARN pow-db init failed ($DB); continuing without"; DB=""; return 0; }
+  ROW=$(sqlite3 "$DB" "INSERT INTO runs
+      (agent_id,label,command,budget_secs,idle_secs,retry_of,started_at,outcome,host)
+      VALUES ('$(printf '%s' "$AGENT_ID" | sed "s/'/''/g")',
+              '$(printf '%s' "$LABEL"    | sed "s/'/''/g")',
+              '$(printf '%s' "$*"        | sed "s/'/''/g")',
+              $BUDGET,$IDLE,
+              '$(printf '%s' "$RETRY_OF" | sed "s/'/''/g")',
+              datetime('now'),'running','$(hostname -s)');
+      SELECT last_insert_rowid();")
+}
+db_finish() { # $1 outcome, $2 exit_code, $3 elapsed, $4 slept_count
+  [ -n "$DB" ] && [ -n "$ROW" ] || return 0
+  sqlite3 "$DB" "UPDATE runs SET ended_at=datetime('now'), outcome='$1',
+      exit_code=$2, elapsed_secs=$3, slept=$4 WHERE id=$ROW;" 2>/dev/null || true
+}
+
+db_init_and_start "$@"
+say "START budget=${BUDGET}s idle_cap=${IDLE}s hard_cap=${HARD_CAP}s${RETRY_OF:+ retry_of=\"$RETRY_OF\"}${DB:+ pow_db=$DB row=$ROW}"
+start=$(date +%s)
+$CAFF "$@" > "$OUT" 2>&1 &
+child=$!
+
+last_size=0
+last_change=$start
+prev_now=$start
+slept_count=0
+while kill -0 "$child" 2>/dev/null; do
+  sleep "$POLL"
+  now=$(date +%s)
+  # sleep-gap detection: wall clock jumped while we "slept" a short poll
+  if [ $(( now - prev_now )) -gt $(( POLL * 3 )) ]; then
+    say "SLEPT wall_gap=$(( now - prev_now ))s — machine likely slept; timers untrusted"
+    slept_count=$((slept_count+1))
+  fi
+  prev_now=$now
+  elapsed=$(( now - start ))
+  size=$(wc -c < "$OUT" 2>/dev/null || echo 0)
+  if [ "$size" -ne "$last_size" ]; then
+    last_size=$size; last_change=$now
+    say "PROGRESS elapsed=${elapsed}s last_line=$(tail -1 "$OUT" | head -c 120)"
+  fi
+  if [ $(( now - last_change )) -ge "$IDLE" ]; then
+    say "STALLED no output for $(( now - last_change ))s (cap ${IDLE}s) — killing"
+    kill -9 "$child" 2>/dev/null; wait "$child" 2>/dev/null
+    say "KILLED after ${elapsed}s; tail:"; tail -5 "$OUT"
+    db_finish stalled 124 "$elapsed" "$slept_count"
+    exit 124
+  fi
+  if [ "$elapsed" -ge "$HARD_CAP" ]; then
+    say "OVERRUN elapsed=${elapsed}s > hard_cap=${HARD_CAP}s — killing"
+    kill -9 "$child" 2>/dev/null; wait "$child" 2>/dev/null
+    say "KILLED after ${elapsed}s; tail:"; tail -5 "$OUT"
+    db_finish overrun 125 "$elapsed" "$slept_count"
+    exit 125
+  fi
+done
+wait "$child"; rc=$?
+elapsed=$(( $(date +%s) - start ))
+db_finish done "$rc" "$elapsed" "$slept_count"
+say "DONE rc=$rc elapsed=${elapsed}s (budget ${BUDGET}s)"
+tail -20 "$OUT"
+rm -f "$OUT"
+exit "$rc"

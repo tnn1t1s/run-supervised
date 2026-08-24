@@ -1,0 +1,15 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "run-supervised",
+  "description": "Supervised execution for agent-launched work, distributed as a Claude Code plugin.",
+  "owner": {
+    "name": "tnn1t1s"
+  },
+  "plugins": [
+    {
+      "name": "run-supervised",
+      "source": "./",
+      "description": "Watchdog wrapper: budgets, output-idle kill, sleep detection, proof-of-work ledger."
+    }
+  ]
+}
